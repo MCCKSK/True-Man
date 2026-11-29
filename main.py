@@ -180,6 +180,8 @@ camera_x = 0
 # 相机平滑系数：每帧朝目标位置移动剩余距离的该比例。
 # 越小越平滑但跟随越慢；越大越灵敏但越生硬。
 CAMERA_LERP = 0.15
+# 当前地图地面 y 坐标，从 map.json 的 ground 字段读取，缺省 360
+current_ground_y = 360
 
 def get_world_bounds():
     """返回当前允许角色活动的世界坐标范围 (left, right)。
@@ -1747,9 +1749,12 @@ def _voice_request_start():
     return True
 
 def get_voice_btn_rect():
-    """返回语音按钮的矩形。放在表情 icon 下方。"""
-    return pygame.Rect(EMOJI_ICON_X, EMOJI_ICON_Y + EMOJI_ICON_SIZE + 5,
-                       EMOJI_ICON_SIZE, EMOJI_ICON_SIZE)
+    """返回语音按钮的矩形。
+    非战斗状态：右上角（emoji 下方）；
+    战斗开场结束后：左上角，与右上角的 emoji 左右对称。"""
+    if STATE == FIGHT and fight_intro_phase == FIGHT_INTRO_DONE:
+        return pygame.Rect(15, 75, EMOJI_ICON_SIZE, EMOJI_ICON_SIZE)
+    return pygame.Rect(W - 55, 15, EMOJI_ICON_SIZE, EMOJI_ICON_SIZE)
 
 def get_voice_dialog_rect():
     """返回语音确认框的矩形。"""
@@ -1757,8 +1762,9 @@ def get_voice_dialog_rect():
     return pygame.Rect((W - _w) // 2, (H - _h) // 2, _w, _h)
 
 def get_voice_volume_panel_rect():
-    """音量调节面板矩形，右键语音按钮时弹出。"""
-    return pygame.Rect(W - 300, 125, 240, 36)
+    """音量调节面板矩形，右键语音按钮时弹出。显示在 speak 按钮右侧。"""
+    _btn = get_voice_btn_rect()
+    return pygame.Rect(_btn.x + EMOJI_ICON_SIZE + 10, _btn.y, 240, 36)
 
 def get_voice_volume_track_rect():
     """音量滑块的轨道矩形。"""
@@ -2329,7 +2335,7 @@ class Character:
             self.attack_power = float(_attack_raw)
         self.jump_phase = 0
         self.vy = 0
-        self.ground_y = 360
+        self.ground_y = current_ground_y
         self.static_frame = None
         # 当前正在播放的动画名，用于联机时同步给客户端
         self.active_anim = "stand"
@@ -2438,6 +2444,26 @@ class Character:
                 'damage': 0
             }
         }
+        # 解析 skill_damage：每个元素是字符串，逗号分隔多个子伤害。
+        # 例：["1800","1851"] 或 ["1000","200,400"]
+        self.skill_damage = []
+        _sd_raw = data.get("skill_damage", [])
+        if isinstance(_sd_raw, list):
+            for _seg in _sd_raw:
+                _vals = []
+                if isinstance(_seg, str):
+                    for _p in _seg.split(","):
+                        _p = _p.strip()
+                        if not _p:
+                            continue
+                        try:
+                            _vals.append(float(_p))
+                        except ValueError:
+                            _vals.append(0.0)
+                elif isinstance(_seg, (int, float)):
+                    _vals.append(float(_seg))
+                self.skill_damage.append(_vals)
+
         if "skills" in data:
             for skill_name, params in data["skills"].items():
                 target = "skill_1" if skill_name == "skill" else skill_name
@@ -3576,6 +3602,13 @@ class Wyk(Character):
     def __init__(self, data):
         super().__init__(data)
 
+def get_skill_damage(char, skill_idx, sub_idx=0):
+    """从角色的 skill_damage 列表读取伤害。
+    skill_idx：0=技能一，1=技能二；
+    sub_idx：同一技能内的第几个子伤害（如 gjl 技能二一段/二段）。
+    不做兜底：json 未配置或越界时直接抛 IndexError，便于发现漏配。"""
+    return float(char.skill_damage[skill_idx][sub_idx])
+
 def get_char_class(name):
     """按角色名返回对应的 Character 子类。未注册的角色用 Chr 兜底。"""
     return {'chr': Chr, 'gjl': Gjl, 'wyk': Wyk}.get(name, Chr)
@@ -3583,8 +3616,8 @@ def get_char_class(name):
 # ---------- 加载资源 ----------
 brick_img = load_image("./temp/choose/brick.png")
 load_brick = load_image("./temp/load/brick.png")
-bg = load_image("./temp/bg/sky/res/bg.png")
-cloud = load_image("./temp/bg/sky/res/cloud_1.png")
+bg = load_image("./temp/home/bg.png")
+cloud = load_image("./temp/home/cloud.png")
 cloud_rect = cloud.get_rect()
 # 战斗场景专用的云飘动状态（与标题界面独立，不影响彼此）
 fight_cloud_rect = cloud.get_rect()
@@ -3593,37 +3626,39 @@ fight_cloud_x = 0
 # sunset 地图：太阳浮动用的相位（每帧累加，通过 sin 得到上下偏移）
 sunset_sun_phase = 0.0
 
-def draw_map_background(map_name, map_img):
+def draw_map_background(map_name, map_layers):
     """绘制战斗地图背景。
-    如果当前地图是草原（文件夹名为 sky），在背景之上叠加一层
-    与标题界面相同效果的飘动云，让战斗场景也有云在缓缓移动。
-    如果当前地图是 sunset，bg 之上是缓慢上下浮动的 sun，
-    最上面是 mountain 覆盖层。
-    """
-    global fight_cloud_x, sunset_sun_phase
-    screen.blit(map_img, (0, 0))
-    if map_name == "sky":
-        fight_cloud_rect.x = MAP_W + fight_cloud_x
-        if fight_cloud_rect.right < 0:
-            fight_cloud_x = 0
-        screen.blit(cloud, fight_cloud_rect)
-        fight_cloud_x -= 1
-    elif map_name == "sunset":
-        # sunset 地图：bg 已铺底，接着绘制太阳（三角函数极缓慢上下小幅度浮动），
-        # 最后把 mountain 覆盖在最上面。
-        # 浮动参数：周期约 10.5 秒（phase 每帧 +0.01），上下幅度 10 像素。
-        if sunset_sun_img is not None:
-            sunset_sun_phase += 0.01
-            _sun_dy = int(math.sin(sunset_sun_phase) * 10)
-            _sun_rect = sunset_sun_img.get_rect(
-                center=(MAP_W // 2, H // 2 + _sun_dy))
-            screen.blit(sunset_sun_img, _sun_rect)
-        if sunset_mountain_img is not None:
-            # mountain 图层在地图中央水平居中，纵向保持贴顶（与原设计一致）。
-            _mt_rect = sunset_mountain_img.get_rect()
-            _mt_rect.centerx = MAP_W // 2
-            _mt_rect.y = 0
-            screen.blit(sunset_mountain_img, _mt_rect)
+    按 res 目录下数字命名的图层叠加：1.png、2.png……数字越大图层越高。
+    每层默认绘制到背景左上角 (0, 0)；
+    若 map.json 里写了对应层号的坐标（如 "2": "20,0"），则优先使用该坐标。
+    特殊动画（飘云、浮动太阳）暂时删去，只保留静态图层。"""
+    if not map_layers:
+        return
+    # 从 maps_data 里找到这张地图的配置，用来查询各层坐标
+    _cfg = {}
+    for _d in maps_data:
+        if _d.get("name") == map_name:
+            _cfg = _d
+            break
+    for _num, _img in map_layers:
+        _x, _y = 0, 0
+        _pos_key = str(_num)
+        if _pos_key in _cfg:
+            _s = _cfg[_pos_key]
+            if isinstance(_s, str) and "," in _s:
+                try:
+                    _px, _py = _s.split(",", 1)
+                    _x = int(_px.strip())
+                    _y = int(_py.strip())
+                except Exception:
+                    _x, _y = 0, 0
+            elif isinstance(_s, (list, tuple)) and len(_s) >= 2:
+                try:
+                    _x = int(_s[0])
+                    _y = int(_s[1])
+                except Exception:
+                    _x, _y = 0, 0
+        screen.blit(_img, (_x, _y))
 cover = load_image("./temp/two_player/cover.png")
 # night 地图专用覆盖层：盖在地图、角色之上，粒子/伤害数字/UI 之下
 try:
@@ -4003,12 +4038,44 @@ for char in char_list:
 
 maps_data = []
 maps_img = {}
-map_img = None
+maps_w = {}
+map_img = []
 for folder in os.listdir("./temp/bg"):
     with open(f"./temp/bg/{folder}/map.json", "r", encoding="utf-8") as f:
         data = json.load(f)
         maps_data.append(data)
-        maps_img[folder] = load_image(f"./temp/bg/{folder}/res/bg.png")
+    # 读取 res 目录下所有数字命名的 png，按数字从小到大作为图层。
+    # 1.png 在最底层，数字越大图层越高。
+    _res_dir = f"./temp/bg/{folder}/res/"
+    _layers = []
+    if os.path.isdir(_res_dir):
+        for _fname in os.listdir(_res_dir):
+            _nm = _fname.rsplit(".", 1)[0]
+            if _nm.isdigit() and _fname.lower().endswith(".png"):
+                try:
+                    _img = load_image(_res_dir + _fname)
+                    _layers.append((int(_nm), _img))
+                except Exception:
+                    pass
+    if _layers:
+        _layers.sort(key=lambda x: x[0])
+        # 存成 (层号, 图片) 元组，绘制时用来查 map.json 里的坐标
+        maps_img[folder] = [(n, img) for n, img in _layers]
+    else:
+        # 兼容旧结构：没有数字命名图层时，回退读取 bg.png，层号记为 1
+        _fallback = f"./temp/bg/{folder}/res/bg.png"
+        if os.path.exists(_fallback):
+            try:
+                maps_img[folder] = [(1, load_image(_fallback))]
+            except Exception:
+                maps_img[folder] = []
+        else:
+            maps_img[folder] = []
+    # 背景宽度从最底层（1.png）获取
+    if maps_img[folder]:
+        maps_w[folder] = maps_img[folder][0][1].get_width()
+    else:
+        maps_w[folder] = 0
 
 # sunset 地图的额外图层：sun 在中间浮动，mountain 覆盖在最上面。
 # 文件位置按约定放在 ./temp/bg/sunset/res/ 下。
@@ -4189,9 +4256,6 @@ def draw_emoji_ui(mouse_pos):
             _my = 75
         else:
             _mx = W - 15 - _mw
-            # 2P 气泡下移，避免盖住右上角的 emoji icon 按钮。
-            # icon 按钮占据 y = EMOJI_ICON_Y ~ EMOJI_ICON_Y + EMOJI_ICON_SIZE
-            # 这里从按钮下方 8 像素开始画气泡。
             _my = EMOJI_ICON_Y + EMOJI_ICON_SIZE + 8
         screen.blit(_msg, (_mx, _my))
         # 表情贴底、左右居中
@@ -4452,7 +4516,8 @@ def reset_character_for_battle(char):
 
 def apply_solo_settings():
     """应用单人设置：换角色、换携带技能、换地图，并重置战斗从头开始。"""
-    global fight_chars, char1_pos, char2_pos, catch_map_json, map_img
+    global fight_chars, char1_pos, char2_pos, catch_map_json, map_img, MAP_W
+    global current_ground_y
     global catch_map_show_name, fight_intro_phase, fight_intro_timer
     global ui_slide_timer, ko_phase, ko_timer, ko_loser_index
     global ko_loser_airborne, ko_bounce_count
@@ -4494,9 +4559,21 @@ def apply_solo_settings():
         _mn = _m.get("name", "")
         if _mn in maps_img:
             map_img = maps_img[_mn]
+        if _mn in maps_w and maps_w[_mn] > 0:
+            MAP_W = maps_w[_mn]
+        try:
+            current_ground_y = int(_m.get("ground", current_ground_y))
+        except Exception:
+            pass
     # 4) 战场重置
-    char1_pos = [200, 360]
-    char2_pos = [800, 360]
+    for _c in fight_chars:
+        _c.ground_y = current_ground_y
+    if training_mode and len(fight_chars) >= 2:
+        char1_pos = [MAP_W // 2 - 200, current_ground_y]
+        char2_pos = [MAP_W // 2 + 200, current_ground_y]
+    else:
+        char1_pos = [MAP_W // 2, current_ground_y]
+        char2_pos = [MAP_W // 2 + 200, current_ground_y]
     damage_numbers.clear()
     book_projectiles.clear()
     explosion_particles.clear()
@@ -4831,7 +4908,7 @@ def build_network_state():
 
 def apply_network_state(s):
     """客户端：把主机发来的状态应用到本地对象。"""
-    global char1_pos, char2_pos, catch_map_json, map_img
+    global char1_pos, char2_pos, catch_map_json, map_img, MAP_W, current_ground_y
     global fight_intro_phase, fight_intro_timer, ui_slide_timer
     global ko_phase, ko_timer, ko_loser_index, ko_loser_airborne
     global STATE
@@ -4851,6 +4928,17 @@ def apply_network_state(s):
             catch_map_json = {"name": _mn}
             if _mn in maps_img:
                 map_img = maps_img[_mn]
+            if _mn in maps_w and maps_w[_mn] > 0:
+                MAP_W = maps_w[_mn]
+            for _md in maps_data:
+                if _md.get("name") == _mn:
+                    try:
+                        current_ground_y = int(_md.get("ground", current_ground_y))
+                    except Exception:
+                        pass
+                    break
+            for _c in fight_chars:
+                _c.ground_y = current_ground_y
     # 位置
     if "pos1" in s and len(fight_chars) >= 1:
         char1_pos[0] = s["pos1"][0]
@@ -5316,6 +5404,8 @@ def draw_client_fight_view(mouse_pos):
         screen = _cam_real_screen
         screen.fill((0, 0, 0))
         screen.blit(_cam_world_surf, (-int(camera_x), 0))
+        # 开场阶段也画语音按钮，避免成员端进入游戏瞬间 speak 消失
+        draw_voice_ui(mouse_pos)
         return
     # 脚底光环
     # 局域网下：本机角色蓝、对方红
@@ -7322,8 +7412,8 @@ while running:
                     STATE = MENU
                     training_mode = False
                     fight_chars = []
-                    char1_pos = [200, 360]
-                    char2_pos = [800, 360]
+                    char1_pos = [200, current_ground_y]
+                    char2_pos = [800, current_ground_y]
                     for char in char_list:
                         char.jump_phase = 0
                         char.vy = 0
@@ -7437,8 +7527,8 @@ while running:
                     net_cleanup()
                     STATE = DUAL_SELECT
                     fight_chars = []
-                    char1_pos = [200, 360]
-                    char2_pos = [800, 360]
+                    char1_pos = [200, current_ground_y]
+                    char2_pos = [800, current_ground_y]
                     for _cc in char_list:
                         _cc.hp = _cc.max_hp
                         _cc.is_hit = False
@@ -8355,20 +8445,37 @@ while running:
         if (not (network_connected and network_role == "client")) and load_time > wait_time:
             STATE = FIGHT
             map_img = maps_img[catch_map_json["name"]]
+            # 按当前背景的实际宽度更新 MAP_W
+            _map_name_now = catch_map_json["name"] if catch_map_json else ""
+            _new_map_w = maps_w.get(_map_name_now, 0)
+            if _new_map_w > 0:
+                MAP_W = _new_map_w
+            # 读取当前地图地面 y 坐标
+            if catch_map_json is not None:
+                try:
+                    current_ground_y = int(catch_map_json.get("ground", current_ground_y))
+                except Exception:
+                    pass
             # 进入新战斗时清空上一局残留的技能 2 武器
             skill2_2_projectiles.clear()
             chr1_skill2_books.clear()
             if not fight_chars:
                 fight_chars = [char_list[0]]
+            for _c in fight_chars:
+                _c.ground_y = current_ground_y
             if network_connected:
-                # 联机开局：把双方拉到地图两端，使开局互相看不到对方。
-                # 配合 2:1 视角：本机角色前方占屏幕 2/3，视野外即对方位置。
-                # 1P 在屏幕左缘（世界 100），2P 在屏幕右缘之外（世界 900）。
-                char1_pos = [100, 360]
-                char2_pos = [900, 360]
+                # 联机开局：1P 靠左边界一定像素，2P 靠右边界一定像素
+                char1_pos = [100, current_ground_y]
+                char2_pos = [MAP_W - 100, current_ground_y]
             else:
-                char1_pos = [200, 360]
-                char2_pos = [800, 360]
+                # 本地游玩：两人屏幕中央正对背景中央，背景不移动
+                _cx = MAP_W // 2
+                if len(fight_chars) == 2:
+                    char1_pos = [_cx - 200, current_ground_y]
+                    char2_pos = [_cx + 200, current_ground_y]
+                else:
+                    char1_pos = [_cx, current_ground_y]
+                    char2_pos = [_cx + 200, current_ground_y]
             if len(fight_chars) == 2:
                 fight_chars[1].facing = "left"
             for char in fight_chars:
@@ -8447,6 +8554,11 @@ while running:
             except Exception:
                 pass
         intro_running = (fight_intro_phase != FIGHT_INTRO_DONE)
+
+        # 训练模式关闭 CD 时，双方体力一直保持满值
+        if training_mode and not cd_enabled:
+            for _c in fight_chars:
+                _c.stamina = _c.max_stamina
 
         # ===== 相机计算（只对局域网联机生效）=====
         # 联机跟随本机角色：相机可以活动（MAP_W > W）时，
@@ -8784,7 +8896,7 @@ while running:
                                     'y': float(_c1_sy),
                                     'angle': _c1_ang,
                                     'speed': CHR1_SKILL1_BOOK_SPEED,
-                                    'damage': CHR1_SKILL1_DAMAGE,
+                                    'damage': get_skill_damage(char1, 0, 0),
                                     'target_x': _c1_tx,
                                     'target_y': _c1_ty,
                                     'age': 0,
@@ -8868,7 +8980,7 @@ while running:
                                             'y': float(_py),
                                             'angle': _ang,
                                             'speed': GJL_SKILL2_CODE2_SPEED,
-                                            'damage': GJL_SKILL2_CODE2_DAMAGE,
+                                            'damage': get_skill_damage(char1, 1, 1),
                                             'is_curved': True,
                                             'track_live': False,
                                             'target_x': _tx,
@@ -8917,7 +9029,7 @@ while running:
                                     'y': _c1_s2_sy,
                                     'angle': _a1,
                                     'angular_speed': CHR1_SKILL2_ANGULAR_SPEED,
-                                    'damage': CHR1_SKILL2_DAMAGE,
+                                    'damage': get_skill_damage(char1, 1, 0),
                                     'age': 0,
                                 })
                             char1.skill2_trigger_seq += 1
@@ -9108,6 +9220,7 @@ while running:
                                     'base_y': sy,
                                     'vx': vx,
                                     'phase': 0,
+                                    'damage': get_skill_damage(char1, 0, 0),
                                 })
 
                 # 技能二前摇计时：被打断就取消，否则到点投出 3 本书
@@ -9136,7 +9249,7 @@ while running:
                                     'base_y': sy,
                                     'vx': vx,
                                     'phase': 0,
-                                    'damage': BOOK_DAMAGE_SKILL2,
+                                    'damage': get_skill_damage(char1, 1, 0),
                                 })
 
                 # wyk 技能二：前摇计时
@@ -9182,7 +9295,7 @@ while running:
                                     # 状态时，本次声波触发隐藏技能：
                                     #   伤害变为 832、本次二技能冷却 +10s、
                                     #   被控玩家持续冒白烟、10s 内暴击率 35%
-                                    _dmg2 = WYK_SKILL2_DAMAGE
+                                    _dmg2 = get_skill_damage(char1, 1, 0)
                                     if (_t_ch.wyk_egg_transformed
                                             and char1.wyk_skill2_damage_override is None):
                                         char1.wyk_skill2_damage_override = 832
@@ -9424,7 +9537,7 @@ while running:
                                     'y': float(_c2_sy),
                                     'angle': _c2_ang,
                                     'speed': CHR1_SKILL1_BOOK_SPEED,
-                                    'damage': CHR1_SKILL1_DAMAGE,
+                                    'damage': get_skill_damage(char2, 0, 0),
                                     'target_x': _c2_tx,
                                     'target_y': _c2_ty,
                                     'age': 0,
@@ -9504,7 +9617,7 @@ while running:
                                             'y': float(_py),
                                             'angle': _ang,
                                             'speed': GJL_SKILL2_CODE2_SPEED,
-                                            'damage': GJL_SKILL2_CODE2_DAMAGE,
+                                            'damage': get_skill_damage(char2, 1, 1),
                                             'is_curved': True,
                                             'track_live': False,
                                             'target_x': _tx,
@@ -9551,7 +9664,7 @@ while running:
                                     'y': _c2_s2_sy,
                                     'angle': _a2,
                                     'angular_speed': CHR1_SKILL2_ANGULAR_SPEED,
-                                    'damage': CHR1_SKILL2_DAMAGE,
+                                    'damage': get_skill_damage(char2, 1, 0),
                                     'age': 0,
                                 })
                             char2.skill2_trigger_seq += 1
@@ -9742,6 +9855,7 @@ while running:
                                     'base_y': sy,
                                     'vx': vx,
                                     'phase': 0,
+                                    'damage': get_skill_damage(char2, 0, 0),
                                 })
 
                 # 技能二前摇计时：被打断就取消，否则到点投出 3 本书
@@ -9770,7 +9884,7 @@ while running:
                                     'base_y': sy,
                                     'vx': vx,
                                     'phase': 0,
-                                    'damage': BOOK_DAMAGE_SKILL2,
+                                    'damage': get_skill_damage(char2, 1, 0),
                                 })
 
                 # wyk 技能二：前摇计时
@@ -9814,7 +9928,7 @@ while running:
                                     # 状态时，本次声波触发隐藏技能：
                                     #   伤害变为 832、本次二技能冷却 +10s、
                                     #   被控玩家持续冒白烟、10s 内暴击率 35%
-                                    _dmg2 = WYK_SKILL2_DAMAGE
+                                    _dmg2 = get_skill_damage(char2, 1, 0)
                                     if (_t_ch.wyk_egg_transformed
                                             and char2.wyk_skill2_damage_override is None):
                                         char2.wyk_skill2_damage_override = 832
@@ -9884,7 +9998,7 @@ while running:
                             if _cr.colliderect(_tr):
                                 # 叠加伤害：冲刺起点到命中点的水平距离 × 3
                                 _dash_dist = abs(_cpos[0] - _c.gjl_skill1_start_x)
-                                _total_dmg = GJL_SKILL1_DAMAGE + int(
+                                _total_dmg = get_skill_damage(_c, 0, 0) + int(
                                     _dash_dist * GJL_SKILL1_DAMAGE_PER_PIXEL)
                                 _new_num = _t.take_damage(
                                     _total_dmg, _c.facing, _cpos, _c)
@@ -9928,7 +10042,7 @@ while running:
                             if _cr.colliderect(_tr):
                                 # 叠加伤害：冲刺起点到命中点的水平距离 × 3
                                 _dash_dist = abs(_cpos[0] - _c.gjl_skill1_start_x)
-                                _total_dmg = GJL_SKILL1_DAMAGE + int(
+                                _total_dmg = get_skill_damage(_c, 0, 0) + int(
                                     _dash_dist * GJL_SKILL1_DAMAGE_PER_PIXEL)
                                 _new_num = _t.take_damage(
                                     _total_dmg, _c.facing, _cpos, _c)
@@ -9975,7 +10089,7 @@ while running:
                                 'y': float(_cpos[1] - 60),
                                 'angle': _angle,
                                 'speed': GJL_SKILL2_CODE_SPEED,
-                                'damage': GJL_SKILL2_CODE_DAMAGE,
+                                'damage': get_skill_damage(_c, 1, 0),
                                 'is_curved': False,
                                 'track_live': True,
                                 'target_x': _tx,
@@ -10256,8 +10370,8 @@ while running:
                     wyk_eggs.remove(_egg)
                     continue
                 # 碰地 -> 碎裂，生成粒子，移除
-                if _egg['y'] >= 360:
-                    spawn_egg_particles(_egg['x'], 360)
+                if _egg['y'] >= current_ground_y:
+                    spawn_egg_particles(_egg['x'], current_ground_y)
                     wyk_eggs.remove(_egg)
                     continue
                 if len(fight_chars) < 2:
@@ -10314,7 +10428,8 @@ while running:
                             _eatkpos = char2_pos if _ei == 0 else char1_pos
                             _efacing = 'right' if _epos[0] > _eatkpos[0] else 'left'
                             _enum = _ec.take_damage(
-                                WYK_SKILL1_REVERT_DAMAGE, _efacing, _eatkpos, _eatk)
+                                get_skill_damage(_ec, 0, 0),
+                                _efacing, _eatkpos, _eatk)
                             if _enum is not None:
                                 _enum.x = _epos[0]
                                 _enum.y = _epos[1] - 80
@@ -10363,8 +10478,8 @@ while running:
                         continue
                     _orb_facing = 'right' if _bx < _orb_tpos[0] else 'left'
                     _orb_num = _orb_t.take_damage(
-                        CHR1_SKILL1_DAMAGE, _orb_facing,
-                        [_bx, _by], _orb_c)
+                        get_skill_damage(_orb_c, 0, 0),
+                        _orb_facing, [_bx, _by], _orb_c)
                     if _orb_num is None:
                         # 目标无敌：视为空击，书不消耗，继续环绕
                         break
@@ -10779,12 +10894,16 @@ while running:
                 'escape': (120, H - 120 + icon_dy),
                 'extra': (190, H - 120 + icon_dy),
             }
+            # P2 图标靠右，内部排布和 P1 一致：
+            # 底部行从左到右 normal / skill_1 / skill_2，
+            # 上排从左到右 escape / extra，不做镜像。
+            # 局域网时 P2 若是本机角色，改用 _lan_icon_pos（靠左）。
             _p2_lan_icon_pos = {
-                'normal': (W - 50, H - 50 + icon_dy),
+                'normal': (W - 190, H - 50 + icon_dy),
                 'skill_1': (W - 120, H - 50 + icon_dy),
-                'skill_2': (W - 190, H - 50 + icon_dy),
+                'skill_2': (W - 50, H - 50 + icon_dy),
                 'escape': (W - 120, H - 120 + icon_dy),
-                'extra': (W - 190, H - 120 + icon_dy),
+                'extra': (W - 50, H - 120 + icon_dy),
             }
             if _show_p1 and len(fight_chars) >= 1:
                 char1 = fight_chars[0]
@@ -10857,7 +10976,10 @@ while running:
                     img = char2.icons.get(skill_name)
                     if img is None:
                         continue
-                    _cx, _cy = _p2_lan_icon_pos[skill_name]
+                    if network_connected:
+                        _cx, _cy = _lan_icon_pos[skill_name]
+                    else:
+                        _cx, _cy = _p2_lan_icon_pos[skill_name]
                     icon = SkillIcon(img, (_cx, _cy), key_label=_p2_label_keys[i])
                     is_cooling = char2.skills[skill_name]['current_cd'] > 0
                     cd_remaining_seconds = char2.skills[skill_name]['current_cd'] / FPS

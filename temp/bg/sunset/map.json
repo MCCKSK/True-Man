@@ -1,4 +1,8 @@
 {
     "name":"sunset",
-    "show_name":"落日"
+    "show_name":"落日",
+    "ground":500,
+    "2":"0,0",
+    "3":"0,0"
+
 }

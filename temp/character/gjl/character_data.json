@@ -7,6 +7,7 @@
     "attack":[473],
     "stand_up":8,
     "power":[15,10],
+    "skill_damage":["832","1343,911"],
     "skills":{
         "normal":{"recovery":10.25,"hurt":[5]},
         "skill_1":{

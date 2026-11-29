@@ -1,4 +1,5 @@
 {
     "name":"night",
-    "show_name":"夜晚"
+    "show_name":"夜晚",
+    "ground":360
 }

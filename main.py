@@ -6287,7 +6287,7 @@ def download_and_apply_thread(zip_url, new_version=None):
         # 计算新旧文件夹路径，用于更新后改名
         _parent_dir = os.path.dirname(game_dir)
         _old_folder_name = os.path.basename(game_dir)
-        _new_folder_name = f"TrueMan-v{new_version}"
+        _new_folder_name = "TrueMan"
         _new_game_dir = os.path.join(_parent_dir, _new_folder_name)
         # 安全检查：不要把桌面或用户主目录本身重命名
         _abs_desktop = os.path.abspath(os.path.join(os.path.expanduser("~"), "Desktop"))

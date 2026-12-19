@@ -112,7 +112,7 @@ def main():
         log(f"[错误] 无法从 {config} 读取版本号")
         return 1
     log(f"      版本号：{ver}")
-    target_name = f"TrueMan-v{ver}"
+    target_name = "TrueMan"
 
     log("[4/6] 打包加密 temp 目录为 temp.dat ...")
     dist_dir = base / "dist"

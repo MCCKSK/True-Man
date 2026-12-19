@@ -6,7 +6,7 @@
     "jump_speed":-20.21,
     "attack":[583],
     "stand_up":16,
-    "power":[15,25],
+    "power":[10,20],
     "skill_damage":["932","125"],
     "skills":{
         "normal":{"recovery":11.56,"hurt":[4]},

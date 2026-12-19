@@ -6,6 +6,8 @@ import json
 import math
 import re
 import socket
+import struct
+import io
 import collections
 import threading
 import tempfile
@@ -14,6 +16,132 @@ import zipfile
 import subprocess
 import urllib.request
 import shutil
+from pathlib import Path
+
+_PACKED_FILES = {}
+_PACKED_ACTIVE = False
+_PACK_KEY = b"TrueMan2024PackKey"
+_PACK_MAGIC = b"TM24"
+
+
+def _resolve_base_dir():
+    if getattr(sys, "frozen", False):
+        return Path(os.path.dirname(sys.executable))
+    try:
+        return Path(__file__).resolve().parent
+    except Exception:
+        return Path(os.getcwd())
+
+
+def try_load_pack():
+    global _PACKED_ACTIVE
+    base = _resolve_base_dir()
+    pack_path = base / "temp.dat"
+    if not pack_path.exists():
+        return
+    try:
+        with open(pack_path, "rb") as f:
+            magic = f.read(4)
+            if magic != _PACK_MAGIC:
+                return
+            count = struct.unpack("<I", f.read(4))[0]
+            for _ in range(count):
+                rlen = struct.unpack("<H", f.read(2))[0]
+                rel = f.read(rlen).decode("utf-8")
+                dlen = struct.unpack("<I", f.read(4))[0]
+                enc = f.read(dlen)
+                key_stream = (_PACK_KEY * ((dlen // len(_PACK_KEY)) + 1))[:dlen]
+                dec = bytes(a ^ b for a, b in zip(enc, key_stream))
+                _PACKED_FILES[rel.replace("/", os.sep)] = dec
+        _PACKED_ACTIVE = True
+    except Exception:
+        _PACKED_FILES.clear()
+        _PACKED_ACTIVE = False
+
+
+def _packed_get(path):
+    if not _PACKED_ACTIVE:
+        return None
+    p = path.replace("/", os.sep).replace("\\", os.sep)
+    if p.startswith("." + os.sep):
+        p = p[2:]
+    return _PACKED_FILES.get(p)
+
+
+def _packed_has_path(path):
+    if not _PACKED_ACTIVE:
+        return os.path.exists(_resolve_path(path))
+    p = path.replace("/", os.sep).replace("\\", os.sep)
+    if p.startswith("." + os.sep):
+        p = p[2:]
+    for key in _PACKED_FILES:
+        if key == p or key.startswith(p.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def _list_packed_dir(dir_path):
+    if not _PACKED_ACTIVE:
+        return os.listdir(_resolve_path(dir_path))
+    base = dir_path.replace("/", os.sep).replace("\\", os.sep)
+    if base.startswith("." + os.sep):
+        base = base[2:]
+    base = base.rstrip(os.sep) + os.sep
+    entries = set()
+    for key in _PACKED_FILES:
+        if key.startswith(base):
+            rest = key[len(base):]
+            if os.sep in rest:
+                entries.add(rest.split(os.sep)[0])
+            elif rest:
+                entries.add(rest)
+    return sorted(entries)
+
+
+def _resolve_path(path):
+    base = _resolve_base_dir()
+    p = Path(path)
+    if p.is_absolute():
+        return p
+    return base / p
+
+
+def load_image(path):
+    data = _packed_get(path)
+    if data is not None:
+        return pygame.image.load(io.BytesIO(data)).convert_alpha()
+    return pygame.image.load(str(_resolve_path(path))).convert_alpha()
+
+
+def load_sound(path):
+    data = _packed_get(path)
+    if data is not None:
+        return pygame.mixer.Sound(file=io.BytesIO(data))
+    return pygame.mixer.Sound(str(_resolve_path(path)))
+
+
+def load_text(path, encoding="utf-8"):
+    data = _packed_get(path)
+    if data is not None:
+        return data.decode(encoding)
+    with open(_resolve_path(path), "r", encoding=encoding) as f:
+        return f.read()
+
+
+def load_bytes(path):
+    data = _packed_get(path)
+    if data is not None:
+        return data
+    with open(_resolve_path(path), "rb") as f:
+        return f.read()
+
+
+def load_font(path, size):
+    data = _packed_get(path)
+    if data is not None:
+        return pygame.font.Font(io.BytesIO(data), size)
+    return pygame.font.Font(str(_resolve_path(path)), size)
+
 
 # 使用自定义字典维护按键状态，解决 Pygame 2.x 键码错位及拖动窗口卡键问题
 _custom_key_state = collections.defaultdict(bool)
@@ -24,6 +152,8 @@ try:
 except pygame.error:
     pygame.display.init()
     pygame.font.init()
+
+try_load_pack()
 
 # 禁用系统输入法（IME）对键盘事件的拦截
 try:
@@ -59,9 +189,9 @@ if sys.platform == 'win32':
 FPS = 60
 clock = pygame.time.Clock()
 
-with open("./temp/NONJ.config", "r", encoding="utf-8") as f:
-    ver = f.readline().strip()
-    _stamina_line = f.readline().strip()
+_config_text = load_text("./temp/NONJ.config")
+ver = _config_text.split("\n")[0].strip()
+_stamina_line = _config_text.split("\n")[1].strip() if "\n" in _config_text else ""
 
 # 体力击飞返还配置：NONJ.config 第二行格式 "1000:10"，
 # 表示目标处于击飞 / 倒地 / 起立前时，攻击方每累计造成 1000 伤害回 10 体力。
@@ -138,7 +268,7 @@ pygame.display.set_caption(f"TrueMan {ver}")
 # 这里直接用 pygame.image.load，不经过 convert_alpha，
 # 避免部分平台在窗口尚未完全初始化时 convert 失败而被跳过。
 try:
-    _icon_surf = pygame.image.load("./temp/icon.png")
+    _icon_surf = load_image("./temp/icon.png")
     pygame.display.set_icon(_icon_surf)
 except Exception:
     pass
@@ -993,10 +1123,6 @@ def net_poll():
         line, network_recv_buffer = network_recv_buffer.split("\n", 1)
         net_handle_message(line.strip())
 
-def load_image(path):
-    return pygame.image.load(path).convert_alpha()
-
-
 # 翻转缓存：pygame.transform.flip 每次调用都会创建一张新 Surface，
 # 角色的动画帧、投射物图片每帧都要翻转一次，性能开销很大。
 # 这里按 id(surf) 缓存翻转结果，同一张图只翻转一次。
@@ -1449,7 +1575,7 @@ _FONT_CACHE = {}
 def get_font(size):
     font = _FONT_CACHE.get(size)
     if font is None:
-        font = pygame.font.Font("./temp/font.ttf", size)
+        font = load_font("./temp/font.ttf", size)
         _FONT_CACHE[size] = font
     return font
 
@@ -2324,6 +2450,7 @@ class Character:
         _power = data.get("power", DEFAULT_SKILL_STAMINA_COSTS)
         if not isinstance(_power, list) or len(_power) < 2:
             _power = DEFAULT_SKILL_STAMINA_COSTS
+        self.power = [int(x) for x in _power]
         self.skill1_stamina_cost = int(_power[0])
         self.skill2_stamina_cost = int(_power[1])
         _attack_raw = data.get("attack", 500)
@@ -2600,33 +2727,28 @@ class Character:
         base = custom_path or f"./temp/character/{self.name}/movement/"
         for anim in ("stand", "walk", "jump", "hit", "skill", "ultimate"):
             path = base + anim + "/"
-            if not os.path.exists(path):
+            if not _packed_has_path(path):
                 continue
             if anim == "hit":
-                # hit 目录下可以有一个或多个子文件夹（1、2、3...），
-                # 每个子文件夹代表普攻的一个连击阶段（1a、2a...）。
-                # 按子文件夹编号排序，每个子文件夹内的 png 按数字排序。
                 subdirs = []
-                for fn in os.listdir(path):
-                    sub = os.path.join(path, fn)
-                    if os.path.isdir(sub) and fn.isdigit():
-                        subdirs.append((int(fn), sub))
+                for fn in _list_packed_dir(path):
+                    if fn.isdigit() and _packed_has_path(path + fn + "/"):
+                        subdirs.append((int(fn), path + fn + "/"))
                 subdirs.sort(key=lambda x: x[0])
                 if subdirs:
                     phases = []
                     for _, sub in subdirs:
                         frames = []
-                        for fname in os.listdir(sub):
+                        for fname in _list_packed_dir(sub):
                             nm = fname.split(".")[0]
                             if nm.isdigit():
-                                frames.append((int(nm), load_image(os.path.join(sub, fname))))
+                                frames.append((int(nm), load_image(sub + fname)))
                         frames.sort(key=lambda x: x[0])
                         phases.append([img for _, img in frames])
                     self.animations[anim] = phases
                 else:
-                    # 兼容旧结构：hit/ 下直接是 png，视为只有一个连击阶段
                     frames = []
-                    for fname in os.listdir(path):
+                    for fname in _list_packed_dir(path):
                         nm = fname.split(".")[0]
                         if nm.isdigit():
                             frames.append((int(nm), load_image(path + fname)))
@@ -2635,7 +2757,7 @@ class Character:
                         self.animations[anim] = [[img for _, img in frames]]
                 continue
             frames = []
-            for fname in os.listdir(path):
+            for fname in _list_packed_dir(path):
                 name = fname.split(".")[0]
                 if name.isdigit():
                     frames.append((int(name), load_image(path + fname)))
@@ -2643,15 +2765,15 @@ class Character:
             self.animations[anim] = [img for _, img in frames]
 
         fall_path = base + "fall/1.png"
-        if os.path.exists(fall_path):
+        if _packed_has_path(fall_path):
             self.fall_img = load_image(fall_path)
         else:
             self.fall_img = None
 
         stand_up_path = base + "stand_up/"
-        if os.path.exists(stand_up_path):
+        if _packed_has_path(stand_up_path):
             frames = []
-            for fname in os.listdir(stand_up_path):
+            for fname in _list_packed_dir(stand_up_path):
                 name = fname.split(".")[0]
                 if name.isdigit():
                     frames.append((int(name), load_image(stand_up_path + fname)))
@@ -2682,11 +2804,11 @@ class Character:
             _sk_base = f"./temp/character/{self.name}/skill/"
             for _sk_sub in ('skill_1_use', 'skill_2_use'):
                 _dir = _sk_base + _sk_sub + "/"
-                if not os.path.isdir(_dir):
+                if not _packed_has_path(_dir):
                     continue
                 _before = []
                 _after = []
-                for _fname in os.listdir(_dir):
+                for _fname in _list_packed_dir(_dir):
                     _base_nm = _fname.rsplit(".", 1)[0]
                     _is_after = _base_nm.startswith("_")
                     _num_str = _base_nm[1:] if _is_after else _base_nm
@@ -3237,17 +3359,6 @@ class Character:
         if self.wyk_egg_transformed:
             return DamageNumber(attacker_pos[0], attacker_pos[1] - 80, actual_damage)
 
-        # 击飞 / 倒地 / 起立前被继续打：攻击方每累计 STAMINA_HIT_DAMAGE_PER
-        # 伤害回 STAMINA_HIT_RECOVER 点体力（数值见 NONJ.config 第二行）
-        _target_was_downed = self.is_hit or self.is_standing_up
-        if not _target_was_downed:
-            attacker.hit_recover_accum = 0
-        attacker.hit_recover_accum += actual_damage
-        while attacker.hit_recover_accum >= STAMINA_HIT_DAMAGE_PER:
-            attacker.hit_recover_accum -= STAMINA_HIT_DAMAGE_PER
-            attacker.stamina = min(attacker.max_stamina,
-                                   attacker.stamina + STAMINA_HIT_RECOVER)
-
         if self.is_standing_up:
             self.is_standing_up = False
             self.stand_up_index = 0
@@ -3725,16 +3836,16 @@ def load_sfx_list(name, category):
     sounds = []
     if audio_available:
         _dir = f"./temp/character/{name}/sounds/{category}/"
-        if os.path.isdir(_dir):
+        if _packed_has_path(_dir):
             try:
-                for _fname in sorted(os.listdir(_dir)):
+                for _fname in _list_packed_dir(_dir):
                     _lower = _fname.lower()
                     if not (_lower.endswith(".mp3")
                             or _lower.endswith(".wav")
                             or _lower.endswith(".ogg")):
                         continue
                     try:
-                        sounds.append(pygame.mixer.Sound(_dir + _fname))
+                        sounds.append(load_sound(_dir + _fname))
                     except Exception:
                         pass
             except Exception:
@@ -3759,9 +3870,7 @@ def play_sfx(name, category):
 extra_skill_data = []
 extra_skill_icons = {}
 try:
-    with open("./temp/fight/extra_skill/skills.json", "r", encoding="utf-8") as f:
-        raw = f.read()
-    # 去掉 JSON 尾部多余的逗号，例如 [ { ... }, ] 这种写法
+    raw = load_text("./temp/fight/extra_skill/skills.json")
     raw = re.sub(r',\s*([\]}])', r'\1', raw)
     extra_skill_data = json.loads(raw)
     extra_skill_data.sort(key=lambda d: d.get("num", 0))
@@ -3771,7 +3880,7 @@ except Exception:
 for _sk in extra_skill_data:
     _num = _sk.get("num", 0)
     _icon_path = f"./temp/fight/extra_skill/{_num}.png"
-    if os.path.exists(_icon_path):
+    if _packed_has_path(_icon_path):
         try:
             extra_skill_icons[_num] = load_image(_icon_path)
         except Exception:
@@ -3828,8 +3937,8 @@ try:
     emoji_message_img = load_image("./temp/emoji/message.png")
 except Exception:
     emoji_message_img = None
-if os.path.exists("./temp/emoji"):
-    for _emoji_fn in sorted(os.listdir("./temp/emoji")):
+if _packed_has_path("./temp/emoji"):
+    for _emoji_fn in _list_packed_dir("./temp/emoji"):
         _emoji_nm = _emoji_fn.split(".")[0]
         if _emoji_nm.isdigit():
             try:
@@ -3861,12 +3970,8 @@ keys_conflict_timer = 0
 # ---------- 读取 About 页面文字 ----------
 about_lines = []
 try:
-    with open("./temp/about.txt", "r", encoding="utf-8") as f:
-        for line in f:
-            stripped = line.rstrip("\n").rstrip("\r")
-            about_lines.append(stripped)
-except FileNotFoundError:
-    about_lines = []
+    _about_text = load_text("./temp/about.txt")
+    about_lines = [l.rstrip("\n").rstrip("\r") for l in _about_text.splitlines()]
 except Exception:
     about_lines = []
 
@@ -3939,11 +4044,11 @@ def load_help_content():
     help_titles = []
     help_total_h = 0
     help_loaded = True
-    if not os.path.exists(HELP_FILE):
+    if not _packed_has_path(HELP_FILE):
         return
     try:
-        with open(HELP_FILE, "r", encoding="utf-8") as f:
-            raw_lines = f.readlines()
+        raw = load_text(HELP_FILE)
+        raw_lines = raw.splitlines(keepends=True)
     except Exception:
         return
     title_font = get_font(26)
@@ -3996,8 +4101,7 @@ choose_list = []
 choose_btns = []
 
 def load_character(name):
-    with open(f"./temp/character/{name}/character_data.json", "r", encoding="utf-8") as f:
-        data = json.load(f)
+    data = json.loads(load_text(f"./temp/character/{name}/character_data.json"))
     choose_list.append(data)
     idx = data["num"] - 1
     row, col = divmod(idx, 3)
@@ -4011,9 +4115,8 @@ for name in ("chr", "gjl", "wyk", "chr_1"):
 
 normal_data = {}
 try:
-    with open("./temp/character/normal.json", "r", encoding="utf-8") as f:
-        normal_data = json.load(f)
-except FileNotFoundError:
+    normal_data = json.loads(load_text("./temp/character/normal.json"))
+except Exception:
     if choose_list:
         normal_data = choose_list[0]
 
@@ -4030,26 +4133,28 @@ for char in char_list:
     char.icons['normal'] = hit_img
     char.icons['escape'] = escape_img
     skill_path = f"./temp/character/{name}/skill/skill_1.png"
-    if os.path.exists(skill_path):
+    if _packed_has_path(skill_path):
         char.icons['skill_1'] = load_image(skill_path)
     ultimate_path = f"./temp/character/{name}/skill/skill_2.png"
-    if os.path.exists(ultimate_path):
+    if _packed_has_path(ultimate_path):
         char.icons['skill_2'] = load_image(ultimate_path)
 
 maps_data = []
 maps_img = {}
 maps_w = {}
 map_img = []
-for folder in os.listdir("./temp/bg"):
-    with open(f"./temp/bg/{folder}/map.json", "r", encoding="utf-8") as f:
-        data = json.load(f)
+for folder in _list_packed_dir("./temp/bg"):
+    try:
+        data = json.loads(load_text(f"./temp/bg/{folder}/map.json"))
         maps_data.append(data)
+    except Exception:
+        continue
     # 读取 res 目录下所有数字命名的 png，按数字从小到大作为图层。
     # 1.png 在最底层，数字越大图层越高。
     _res_dir = f"./temp/bg/{folder}/res/"
     _layers = []
-    if os.path.isdir(_res_dir):
-        for _fname in os.listdir(_res_dir):
+    if _packed_has_path(_res_dir):
+        for _fname in _list_packed_dir(_res_dir):
             _nm = _fname.rsplit(".", 1)[0]
             if _nm.isdigit() and _fname.lower().endswith(".png"):
                 try:
@@ -4064,7 +4169,7 @@ for folder in os.listdir("./temp/bg"):
     else:
         # 兼容旧结构：没有数字命名图层时，回退读取 bg.png，层号记为 1
         _fallback = f"./temp/bg/{folder}/res/bg.png"
-        if os.path.exists(_fallback):
+        if _packed_has_path(_fallback):
             try:
                 maps_img[folder] = [(1, load_image(_fallback))]
             except Exception:
@@ -4576,11 +4681,18 @@ def apply_solo_settings():
         char2_pos = [MAP_W // 2 + 200, current_ground_y]
     damage_numbers.clear()
     book_projectiles.clear()
+    wyk_eggs.clear()
+    wyk_egg_particles.clear()
     explosion_particles.clear()
     smoke_particles.clear()
     blood_particles.clear()
     skill2_2_projectiles.clear()
+    gjl_skill2_projectiles.clear()
+    chr1_track_books.clear()
     chr1_skill2_books.clear()
+    chr1_aura_particles.clear()
+    _client_last_projs = []
+    _client_last_eggs = []
     fight_intro_phase = FIGHT_INTRO_READY_STAMP
     fight_intro_timer = 0
     ui_slide_timer = UI_SLIDE_FRAMES
@@ -6627,10 +6739,10 @@ while running:
                         _c.icons['normal'] = hit_img
                         _c.icons['escape'] = escape_img
                         _sp = f"./temp/character/{_name}/skill/skill_1.png"
-                        if os.path.exists(_sp):
+                        if _packed_has_path(_sp):
                             _c.icons['skill_1'] = load_image(_sp)
                         _up = f"./temp/character/{_name}/skill/skill_2.png"
-                        if os.path.exists(_up):
+                        if _packed_has_path(_up):
                             _c.icons['skill_2'] = load_image(_up)
                     fight_chars = [_c1, _c2]
                     # 训练模式：2P 默认携带技能 1（隐身）
@@ -6947,10 +7059,10 @@ while running:
                         char.icons['normal'] = hit_img
                         char.icons['escape'] = escape_img
                         skill_path = f"./temp/character/{name}/skill/skill_1.png"
-                        if os.path.exists(skill_path):
+                        if _packed_has_path(skill_path):
                             char.icons['skill_1'] = load_image(skill_path)
                         ultimate_path = f"./temp/character/{name}/skill/skill_2.png"
-                        if os.path.exists(ultimate_path):
+                        if _packed_has_path(ultimate_path):
                             char.icons['skill_2'] = load_image(ultimate_path)
                     fight_chars = [char1, char2]
                     avatar_show.set(
@@ -7659,10 +7771,10 @@ while running:
                 _c.icons['normal'] = hit_img
                 _c.icons['escape'] = escape_img
                 _sp = f"./temp/character/{_name}/skill/skill_1.png"
-                if os.path.exists(_sp):
+                if _packed_has_path(_sp):
                     _c.icons['skill_1'] = load_image(_sp)
                 _up = f"./temp/character/{_name}/skill/skill_2.png"
-                if os.path.exists(_up):
+                if _packed_has_path(_up):
                     _c.icons['skill_2'] = load_image(_up)
             fight_chars = [_c1, _c2]
             # 1P 方触发一次双方头像滑入（在随后的 SHOW_MAP 里展示）；
@@ -8398,7 +8510,7 @@ while running:
                 if not catch_played:
                     if audio_available:
                         try:
-                            pygame.mixer.Sound("./temp/load/catch.wav").play()
+                            load_sound("./temp/load/catch.wav").play()
                         except pygame.error:
                             pass
                     catch_played = True
@@ -8406,7 +8518,7 @@ while running:
                     if not audio_available or not pygame.mixer.get_busy():
                         if audio_available:
                             try:
-                                pygame.mixer.Sound("./temp/load/got.wav").play()
+                                load_sound("./temp/load/got.wav").play()
                             except pygame.error:
                                 pass
                         catch_finished = True
@@ -8796,9 +8908,7 @@ while running:
                                 and char1.pending_book_launch == 0
                                 and char1.gjl_skill1_phase == 0
                                 and char1.name == 'chr'
-                                and chr_book_img is not None
-                                and char1.stamina >= char1.skill1_stamina_cost):
-                            char1.stamina -= char1.skill1_stamina_cost
+                                and chr_book_img is not None):
                             char1.skills['skill_1']['current_cd'] = char1.skills['skill_1']['cd']
                             char1.pending_book_launch = max(1, int(char1.skills['skill_1']['recovery']))
                             # 前摇期间不移动、不播放攻击动画；角色原地硬直等待。
@@ -8812,13 +8922,7 @@ while running:
                                 and char1.gjl_skill1_uses_left > 0
                                 and char1.pending_book_launch == 0
                                 and char1.gjl_skill1_phase == 0
-                                and char1.name == 'gjl'
-                                and (char1.gjl_skill1_uses_left < GJL_SKILL1_STORE_COUNT
-                                     or char1.stamina >= char1.skill1_stamina_cost)):
-                            # 存储技能：只有本轮第一下消耗体力，后续次免费
-                            if char1.gjl_skill1_uses_left == GJL_SKILL1_STORE_COUNT:
-                                char1.stamina -= char1.skill1_stamina_cost
-                            # gjl 技能一改为存储技能：先扣次数，归 0 时进冷却
+                                and char1.name == 'gjl'):
                             char1.gjl_skill1_uses_left -= 1
                             if char1.gjl_skill1_uses_left <= 0:
                                 char1.skills['skill_1']['current_cd'] = char1.skills['skill_1']['cd']
@@ -8838,10 +8942,7 @@ while running:
                                 and char1.pending_book_launch == 0
                                 and char1.gjl_skill1_phase == 0
                                 and char1.name == 'wyk'
-                                and wyk_egg_img is not None
-                                and char1.stamina >= char1.skill1_stamina_cost):
-                            char1.stamina -= char1.skill1_stamina_cost
-                            # wyk 技能一：普通技能，按下立即进入冷却。
+                                and wyk_egg_img is not None):
                             char1.skills['skill_1']['current_cd'] = char1.skills['skill_1']['cd']
                             char1.pending_book_launch = max(1, int(char1.skills['skill_1']['recovery']))
                             # 【音效】触发技能一 -> 播 skill_1，seq +1
@@ -8851,16 +8952,12 @@ while running:
                                 and not char1.is_training_dead
                                 and char1.name == 'chr_1'
                                 and chr1_book_img is not None
-                                and ((not char1.chr1_skill1_activated
-                                      and char1.stamina >= char1.skill1_stamina_cost)
+                                and ((not char1.chr1_skill1_activated)
                                      or (char1.chr1_skill1_activated
                                          and char1.skills['skill_1']['current_cd'] <= 0
                                          and char1.chr1_skill1_uses_left > 0))):
-                            # 召唤时消耗一次体力；之后释放追踪书免费
-                            if not char1.chr1_skill1_activated:
-                                char1.stamina -= char1.skill1_stamina_cost
                             # chr_1 技能一：
-                            #   第一次按下 -> 召唤 3 本环绕书（不消耗、不释放）
+                            #   第一次按下 -> 召唤 3 本环绕书
                             #   之后每按一次 -> 释放 1 本追踪书
                             if not char1.chr1_skill1_activated:
                                 char1.chr1_skill1_activated = True
@@ -8917,14 +9014,7 @@ while running:
                                 and char1.pending_skill2_launch == 0
                                 and char1.pending_book_launch == 0
                                 and char1.name == 'chr'
-                                and chr_book_img is not None
-                                and (char1.skill2_uses_left < SKILL2_THROW_COUNT
-                                     or char1.stamina >= char1.skill2_stamina_cost)):
-                            # 存储技能：只有本轮第一下消耗体力，后续次免费
-                            if char1.skill2_uses_left == SKILL2_THROW_COUNT:
-                                char1.stamina -= char1.skill2_stamina_cost
-                            # 技能二有前摇：按下先进入前摇，前摇结束才真正投出 3 本书。
-                            # 次数在按下瞬间就扣掉（视为已使用），前摇被打断也不退还。
+                                and chr_book_img is not None):
                             char1.skill2_uses_left -= 1
                             if char1.skill2_uses_left <= 0:
                                 char1.skills['skill_2']['current_cd'] = char1.skills['skill_2']['cd']
@@ -8940,10 +9030,7 @@ while running:
                             #   phase==0 且 CD 好了 -> 进入前摇
                             #   phase==2（第一段 code 飞行中）-> 触发二段
                             if (char1.gjl_skill2_phase == 0
-                                    and char1.skills['skill_2']['current_cd'] <= 0
-                                    and char1.stamina >= char1.skill2_stamina_cost):
-                                char1.stamina -= char1.skill2_stamina_cost
-                                # 普通技能：按下立即进入冷却
+                                    and char1.skills['skill_2']['current_cd'] <= 0):
                                 char1.skills['skill_2']['current_cd'] = char1.skills['skill_2']['cd']
                                 char1.gjl_skill2_phase = 1
                                 char1.gjl_skill2_timer = GJL_SKILL2_WINDUP_FRAMES
@@ -8997,11 +9084,9 @@ while running:
                                 and not char1.wyk_skill2_active
                                 and char1.pending_book_launch == 0
                                 and char1.pending_skill2_launch == 0
-                                and char1.name == 'wyk'
-                                and char1.stamina >= char1.skill2_stamina_cost):
+                                and char1.name == 'wyk'):
                             # wyk 技能二（声波）：按下立即进入 CD，
                             # 进入前摇（显示 skill_2_use1.png）
-                            char1.stamina -= char1.skill2_stamina_cost
                             char1.skills['skill_2']['current_cd'] = char1.skills['skill_2']['cd']
                             char1.pending_wyk_skill2_launch = max(1, int(char1.skills['skill_2']['recovery']))
                             char1.skill2_trigger_seq += 1
@@ -9010,13 +9095,11 @@ while running:
                                 and not char1.is_training_dead
                                 and char1.skills['skill_2']['current_cd'] <= 0
                                 and char1.name == 'chr_1'
-                                and chr1_book_img is not None
-                                and char1.stamina >= char1.skill2_stamina_cost):
+                                and chr1_book_img is not None):
                             # chr_1 技能二（旋转散射书，普通技能）：
                             # 以角色朝向为基础角，旋转一整圈均匀发射 16 本书，
                             # 每本书沿自己的角度直线飞行，命中造成固定伤害。
                             # 按下立即进入冷却。
-                            char1.stamina -= char1.skill2_stamina_cost
                             char1.skills['skill_2']['current_cd'] = char1.skills['skill_2']['cd']
                             _c1_base_ang = 0.0 if char1.facing == 'right' else math.pi
                             _c1_s2_sx = float(char1_pos[0])
@@ -9220,6 +9303,7 @@ while running:
                                     'base_y': sy,
                                     'vx': vx,
                                     'phase': 0,
+                                    'skill_idx': 0,
                                     'damage': get_skill_damage(char1, 0, 0),
                                 })
 
@@ -9249,6 +9333,7 @@ while running:
                                     'base_y': sy,
                                     'vx': vx,
                                     'phase': 0,
+                                    'skill_idx': 1,
                                     'damage': get_skill_damage(char1, 1, 0),
                                 })
 
@@ -9323,6 +9408,8 @@ while running:
                                         shake.start()
                                         char1.wyk_skill2_hit = True
                                         char1.wyk_skill2_last_hit_frame = ui_frame_count
+                                        if len(char1.power) > 1:
+                                            char1.stamina = min(char1.max_stamina, char1.stamina + char1.power[1])
                         if char1.wyk_skill2_timer <= 0:
                             char1.wyk_skill2_active = False
                             char1.wyk_skill2_hit = False
@@ -9437,9 +9524,7 @@ while running:
                                 and char2.pending_book_launch == 0
                                 and char2.gjl_skill1_phase == 0
                                 and char2.name == 'chr'
-                                and chr_book_img is not None
-                                and char2.stamina >= char2.skill1_stamina_cost):
-                            char2.stamina -= char2.skill1_stamina_cost
+                                and chr_book_img is not None):
                             char2.skills['skill_1']['current_cd'] = char2.skills['skill_1']['cd']
                             char2.pending_book_launch = max(1, int(char2.skills['skill_1']['recovery']))
                             # 前摇期间不移动、不播放攻击动画；角色原地硬直等待。
@@ -9453,13 +9538,7 @@ while running:
                                 and char2.gjl_skill1_uses_left > 0
                                 and char2.pending_book_launch == 0
                                 and char2.gjl_skill1_phase == 0
-                                and char2.name == 'gjl'
-                                and (char2.gjl_skill1_uses_left < GJL_SKILL1_STORE_COUNT
-                                     or char2.stamina >= char2.skill1_stamina_cost)):
-                            # 存储技能：只有本轮第一下消耗体力，后续次免费
-                            if char2.gjl_skill1_uses_left == GJL_SKILL1_STORE_COUNT:
-                                char2.stamina -= char2.skill1_stamina_cost
-                            # gjl 技能一改为存储技能：先扣次数，归 0 时进冷却
+                                and char2.name == 'gjl'):
                             char2.gjl_skill1_uses_left -= 1
                             if char2.gjl_skill1_uses_left <= 0:
                                 char2.skills['skill_1']['current_cd'] = char2.skills['skill_1']['cd']
@@ -9479,10 +9558,7 @@ while running:
                                 and char2.pending_book_launch == 0
                                 and char2.gjl_skill1_phase == 0
                                 and char2.name == 'wyk'
-                                and wyk_egg_img is not None
-                                and char2.stamina >= char2.skill1_stamina_cost):
-                            char2.stamina -= char2.skill1_stamina_cost
-                            # wyk 技能一：普通技能，按下立即进入冷却。
+                                and wyk_egg_img is not None):
                             char2.skills['skill_1']['current_cd'] = char2.skills['skill_1']['cd']
                             char2.pending_book_launch = max(1, int(char2.skills['skill_1']['recovery']))
                             # 【音效】触发技能一 -> 播 skill_1，seq +1
@@ -9492,16 +9568,12 @@ while running:
                                 and not char2.is_training_dead
                                 and char2.name == 'chr_1'
                                 and chr_book_img is not None
-                                and ((not char2.chr1_skill1_activated
-                                      and char2.stamina >= char2.skill1_stamina_cost)
+                                and ((not char2.chr1_skill1_activated)
                                      or (char2.chr1_skill1_activated
                                          and char2.skills['skill_1']['current_cd'] <= 0
                                          and char2.chr1_skill1_uses_left > 0))):
-                            # 召唤时消耗一次体力；之后释放追踪书免费
-                            if not char2.chr1_skill1_activated:
-                                char2.stamina -= char2.skill1_stamina_cost
                             # chr_1 技能一：
-                            #   第一次按下 -> 召唤 3 本环绕书（不消耗、不释放）
+                            #   第一次按下 -> 召唤 3 本环绕书
                             #   之后每按一次 -> 释放 1 本追踪书
                             if not char2.chr1_skill1_activated:
                                 char2.chr1_skill1_activated = True
@@ -9558,13 +9630,7 @@ while running:
                                 and char2.pending_skill2_launch == 0
                                 and char2.pending_book_launch == 0
                                 and char2.name == 'chr'
-                                and chr_book_img is not None
-                                and (char2.skill2_uses_left < SKILL2_THROW_COUNT
-                                     or char2.stamina >= char2.skill2_stamina_cost)):
-                            # 存储技能：只有本轮第一下消耗体力，后续次免费
-                            if char2.skill2_uses_left == SKILL2_THROW_COUNT:
-                                char2.stamina -= char2.skill2_stamina_cost
-                            # 技能二有前摇：按下先进入前摇，前摇结束才真正投出 3 本书。
+                                and chr_book_img is not None):
                             char2.skill2_uses_left -= 1
                             if char2.skill2_uses_left <= 0:
                                 char2.skills['skill_2']['current_cd'] = char2.skills['skill_2']['cd']
@@ -9577,10 +9643,7 @@ while running:
                                 and char2.name == 'gjl'
                                 and gjl_code_img is not None):
                             if (char2.gjl_skill2_phase == 0
-                                    and char2.skills['skill_2']['current_cd'] <= 0
-                                    and char2.stamina >= char2.skill2_stamina_cost):
-                                char2.stamina -= char2.skill2_stamina_cost
-                                # 普通技能：按下立即进入冷却
+                                    and char2.skills['skill_2']['current_cd'] <= 0):
                                 char2.skills['skill_2']['current_cd'] = char2.skills['skill_2']['cd']
                                 char2.gjl_skill2_phase = 1
                                 char2.gjl_skill2_timer = GJL_SKILL2_WINDUP_FRAMES
@@ -9634,9 +9697,7 @@ while running:
                                 and not char2.wyk_skill2_active
                                 and char2.pending_book_launch == 0
                                 and char2.pending_skill2_launch == 0
-                                and char2.name == 'wyk'
-                                and char2.stamina >= char2.skill2_stamina_cost):
-                            char2.stamina -= char2.skill2_stamina_cost
+                                and char2.name == 'wyk'):
                             # wyk 技能二（声波）
                             char2.skills['skill_2']['current_cd'] = char2.skills['skill_2']['cd']
                             char2.pending_wyk_skill2_launch = max(1, int(char2.skills['skill_2']['recovery']))
@@ -9646,12 +9707,10 @@ while running:
                                 and not char2.is_training_dead
                                 and char2.skills['skill_2']['current_cd'] <= 0
                                 and char2.name == 'chr_1'
-                                and chr1_book_img is not None
-                                and char2.stamina >= char2.skill2_stamina_cost):
+                                and chr1_book_img is not None):
                             # chr_1 技能二（旋转散射书，普通技能）：
                             # 以角色朝向为基础角，旋转一整圈均匀发射 16 本书。
                             # 按下立即进入冷却。
-                            char2.stamina -= char2.skill2_stamina_cost
                             char2.skills['skill_2']['current_cd'] = char2.skills['skill_2']['cd']
                             _c2_base_ang = 0.0 if char2.facing == 'right' else math.pi
                             _c2_s2_sx = float(char2_pos[0])
@@ -9855,6 +9914,7 @@ while running:
                                     'base_y': sy,
                                     'vx': vx,
                                     'phase': 0,
+                                    'skill_idx': 0,
                                     'damage': get_skill_damage(char2, 0, 0),
                                 })
 
@@ -9884,6 +9944,7 @@ while running:
                                     'base_y': sy,
                                     'vx': vx,
                                     'phase': 0,
+                                    'skill_idx': 1,
                                     'damage': get_skill_damage(char2, 1, 0),
                                 })
 
@@ -9954,6 +10015,8 @@ while running:
                                         shake.start()
                                         char2.wyk_skill2_hit = True
                                         char2.wyk_skill2_last_hit_frame = ui_frame_count
+                                        if len(char2.power) > 1:
+                                            char2.stamina = min(char2.max_stamina, char2.stamina + char2.power[1])
                         if char2.wyk_skill2_timer <= 0:
                             char2.wyk_skill2_active = False
                             char2.wyk_skill2_hit = False
@@ -10010,6 +10073,8 @@ while running:
                                     damage_numbers.append(_new_num)
                                     shake.start()
                                     _c.gjl_skill1_hit = True
+                                    if len(_c.power) > 0:
+                                        _c.stamina = min(_c.max_stamina, _c.stamina + _c.power[0])
                         if _c.gjl_skill1_timer <= 0:
                             _c.gjl_skill1_phase = 0
                             _c.gjl_skill1_hit = False
@@ -10054,6 +10119,8 @@ while running:
                                     damage_numbers.append(_new_num)
                                     shake.start()
                                     _c.gjl_skill1_hit = True
+                                    if len(_c.power) > 0:
+                                        _c.stamina = min(_c.max_stamina, _c.stamina + _c.power[0])
                         if _c.gjl_skill1_timer <= 0:
                             _c.gjl_skill1_phase = 0
                             _c.gjl_skill1_hit = False
@@ -10166,6 +10233,11 @@ while running:
                         _new_num.y = _tpos[1] - 80
                         damage_numbers.append(_new_num)
                         shake.start()
+                        if len(_atk.power) > 1:
+                            if _p.get('is_curved', False):
+                                _atk.stamina = min(_atk.max_stamina, _atk.stamina + _atk.power[1] // 2)
+                            else:
+                                _atk.stamina = min(_atk.max_stamina, _atk.stamina + _atk.power[1])
                         gjl_skill2_projectiles.remove(_p)
 
             # ===== chr_1 技能一：追踪书更新与碰撞 =====
@@ -10205,8 +10277,9 @@ while running:
                         _new_num.y = _tpos[1] - 80
                         damage_numbers.append(_new_num)
                         shake.start()
-                        # 累计 book 命中次数（用于自动二技能触发）
                         _atk.chr1_book_hit_count += 1
+                        if len(_atk.power) > 0:
+                            _atk.stamina = min(_atk.max_stamina, _atk.stamina + _atk.power[0])
                         chr1_track_books.remove(_p)
 
             # chr_1 自动二技能已删除
@@ -10251,8 +10324,9 @@ while running:
                         _new_num.y = _tpos[1] - 80
                         damage_numbers.append(_new_num)
                         shake.start()
-                        # 累计 book 命中次数（用于自动二技能触发）
                         _atk.chr1_book_hit_count += 1
+                        if len(_atk.power) > 1:
+                            _atk.stamina = min(_atk.max_stamina, _atk.stamina + _atk.power[1])
                         chr1_skill2_books.remove(_p)
 
             # ===== 攻击判定 =====
@@ -10358,6 +10432,9 @@ while running:
                         damage_numbers.append(new_num)
                         shake.start()
                         spawn_explosion(proj['x'], proj['y'])
+                        _sk_idx = proj.get('skill_idx', 0)
+                        if len(attacker.power) > _sk_idx:
+                            attacker.stamina = min(attacker.max_stamina, attacker.stamina + attacker.power[_sk_idx])
                         book_projectiles.remove(proj)
 
             # wyk 技能一：蛋投射物更新与碰撞
@@ -10407,9 +10484,11 @@ while running:
                         _t.pending_skill2_launch = 0
                         _t.extra_invis_active = False
                         spawn_smoke(_tpos[0], _tpos[1])
-                        # 移除蛋（不生成蛋碎粒子，因为没碎）
                         wyk_eggs.remove(_egg)
                         shake.start()
+                        _atk_wyk = fight_chars[_egg['owner_index']]
+                        if len(_atk_wyk.power) > 0:
+                            _atk_wyk.stamina = min(_atk_wyk.max_stamina, _atk_wyk.stamina + _atk_wyk.power[0])
 
             # wyk 技能一：变身计时更新（在战斗循环里统一处理）
             for _ei in range(min(len(fight_chars), 2)):
@@ -10483,13 +10562,13 @@ while running:
                     if _orb_num is None:
                         # 目标无敌：视为空击，书不消耗，继续环绕
                         break
-                    # 累计 book 命中次数（用于自动二技能触发）
                     _orb_c.chr1_book_hit_count += 1
                     _orb_num.x = _orb_tpos[0]
                     _orb_num.y = _orb_tpos[1] - 80
                     damage_numbers.append(_orb_num)
                     shake.start()
-                    # 只消耗碰到敌人的那一本书（用它的索引 _bi 定位）
+                    if len(_orb_c.power) > 0:
+                        _orb_c.stamina = min(_orb_c.max_stamina, _orb_c.stamina + _orb_c.power[0])
                     if 0 <= _bi < 3:
                         _orb_c.chr1_orbit_books_alive[_bi] = False
                     _orb_c.chr1_skill1_uses_left = sum(
@@ -11396,3 +11475,4 @@ while running:
 
 _final_cleanup()
 sys.exit()
+hello

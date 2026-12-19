@@ -1,2 +1,2 @@
-https://foruda.gitee.com/attach_file/1797665568136882217/trueman.zip?token=8515113cf42b8b0ca52d6bc1a9f61d59&ts=1797665576&attname=TrueMan.zip
+https://foruda.gitee.com/attach_file/1797666173609750549/trueman.zip?token=93714c2c82dbba7540a1f05c4945da69&ts=1797666200&attname=TrueMan.zip
 v0.5.0-beta

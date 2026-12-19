@@ -6164,66 +6164,72 @@ def download_and_apply_thread(zip_url, new_version=None):
         temp_dir = tempfile.mkdtemp(prefix="trueman_update_")
         zip_path = os.path.join(temp_dir, "update.zip")
         
-        # 只有 GitHub 域名的链接才拼代理；其他直链直接用原地址
-        if ("github.com" in zip_url) or ("githubusercontent.com" in zip_url):
-            _proxies = [
-                "",
-                "https://gh-proxy.com/",
-                "https://ghproxy.net/",
-                "https://ghfast.top/",
-                "https://gh.llkk.cc/",
-            ]
+        _is_github = ("github.com" in zip_url) or ("githubusercontent.com" in zip_url)
+        _is_gitee = "gitee.com" in zip_url
+
+        _proxy_list = [
+            "",
+            "https://gh-proxy.com/",
+            "https://ghproxy.net/",
+            "https://ghfast.top/",
+            "https://gh.llkk.cc/",
+        ]
+        if _is_github or _is_gitee:
             _urls_to_try = []
-            _clean_url = zip_url.replace("https://github.com/", "")
-            for _p in _proxies:
+            for _p in _proxy_list:
                 _urls_to_try.append(_p + zip_url)
-                if _p:
-                    _urls_to_try.append(_p + _clean_url)
             _urls_to_try = list(dict.fromkeys(_urls_to_try))
         else:
             _urls_to_try = [zip_url]
-        
+
         _success = False
         _last_err = ""
         for _try_url in _urls_to_try:
             try:
-                # 1. 探测是否支持分段 (HEAD 请求)
-                _req = urllib.request.Request(_try_url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(_req, timeout=10) as r:
-                    _total = int(r.headers.get("Content-Length") or 0)
-                    _accept_ranges = r.headers.get("Accept-Ranges") == "bytes"
-                    
-                if _total <= 0:
-                    continue
-                    
-                with open(zip_path, "wb") as f:
-                    f.truncate(_total)
-                    
-                _downloaded = 0
-                _start_t = time.time()
-                _lock = threading.Lock()
-                
-                def _download_chunk(_s, _e):
-                    nonlocal _downloaded
-                    _headers = {"User-Agent": "Mozilla/5.0", "Range": f"bytes={_s}-{_e}"}
-                    _r = urllib.request.Request(_try_url, headers=_headers)
-                    try:
-                        with urllib.request.urlopen(_r, timeout=30) as resp:
-                            with open(zip_path, "r+b") as file:
-                                file.seek(_s)
-                                while True:
-                                    _chunk = resp.read(65536)
-                                    if not _chunk:
-                                        break
-                                    file.write(_chunk)
-                                    with _lock:
-                                        _downloaded += len(_chunk)
-                    except Exception as ex:
-                        raise RuntimeError(str(ex))
+                _total = 0
+                _accept_ranges = False
+                _head_ok = False
+                try:
+                    _head_req = urllib.request.Request(
+                        _try_url, method="HEAD",
+                        headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(_head_req, timeout=10) as _hr:
+                        _total = int(_hr.headers.get("Content-Length") or 0)
+                        _accept_ranges = _hr.headers.get("Accept-Ranges") == "bytes"
+                        _head_ok = True
+                except Exception:
+                    _total = 0
+                    _accept_ranges = False
+                    _head_ok = False
 
-                _done = False
-                if _accept_ranges:
-                    _threads = 8
+                if _head_ok and _total > 0 and _accept_ranges:
+                    with open(zip_path, "wb") as f:
+                        f.truncate(_total)
+
+                    _downloaded = 0
+                    _start_t = time.time()
+                    _lock = threading.Lock()
+
+                    def _download_chunk(_s, _e):
+                        nonlocal _downloaded
+                        _headers = {"User-Agent": "Mozilla/5.0",
+                                    "Range": f"bytes={_s}-{_e}"}
+                        _r = urllib.request.Request(_try_url, headers=_headers)
+                        try:
+                            with urllib.request.urlopen(_r, timeout=30) as resp:
+                                with open(zip_path, "r+b") as file:
+                                    file.seek(_s)
+                                    while True:
+                                        _chunk = resp.read(65536)
+                                        if not _chunk:
+                                            break
+                                        file.write(_chunk)
+                                        with _lock:
+                                            _downloaded += len(_chunk)
+                        except Exception as ex:
+                            raise RuntimeError(str(ex))
+
+                    _threads = 4
                     _chunk_sz = _total // _threads
                     _futures = []
                     with concurrent.futures.ThreadPoolExecutor(max_workers=_threads) as ex:
@@ -6241,17 +6247,46 @@ def download_and_apply_thread(zip_url, new_version=None):
                             with update_lock:
                                 update_download_progress = {
                                     "phase": "download", "percentage": _pct,
-                                    "speed": _spd_str, "eta": f"{_eta // 60:02d}:{_eta % 60:02d}",
+                                    "speed": _spd_str,
+                                    "eta": f"{_eta // 60:02d}:{_eta % 60:02d}",
                                     "downloaded": _downloaded, "total": _total
                                 }
                             time.sleep(0.1)
                         for f in _futures:
                             f.result()
                 else:
-                    _download_chunk(0, _total - 1)
-                    
-                if _downloaded < _total:
-                    raise RuntimeError("下载未完成")
+                    with open(zip_path, "wb") as f:
+                        _dl_req = urllib.request.Request(
+                            _try_url, headers={"User-Agent": "Mozilla/5.0"})
+                        with urllib.request.urlopen(_dl_req, timeout=60) as resp:
+                            _stream_total = int(resp.headers.get("Content-Length") or 0)
+                            _downloaded = 0
+                            _start_t = time.time()
+                            while True:
+                                _chunk = resp.read(65536)
+                                if not _chunk:
+                                    break
+                                f.write(_chunk)
+                                _downloaded += len(_chunk)
+                                _now = time.time()
+                                _el = max(0.1, _now - _start_t)
+                                _spd = _downloaded / _el
+                                _spd_str = _fmt_size(_spd) + "/s"
+                                if _stream_total > 0:
+                                    _pct = int(_downloaded * 100 / _stream_total)
+                                    _eta = int((_stream_total - _downloaded) / _spd) if _spd > 0 else 0
+                                else:
+                                    _pct = 0
+                                    _eta = 0
+                                with update_lock:
+                                    update_download_progress = {
+                                        "phase": "download", "percentage": _pct,
+                                        "speed": _spd_str,
+                                        "eta": f"{_eta // 60:02d}:{_eta % 60:02d}",
+                                        "downloaded": _downloaded,
+                                        "total": _stream_total
+                                    }
+
                 if not zipfile.is_zipfile(zip_path):
                     raise RuntimeError("非合法ZIP")
                 _success = True
